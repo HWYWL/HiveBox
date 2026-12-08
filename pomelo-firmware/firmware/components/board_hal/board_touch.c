@@ -89,6 +89,31 @@ static void touch_task(void *arg)
             int32_t x = (int32_t)pt_data.x;
             int32_t y = (int32_t)pt_data.y;
 
+            /* 画面被 `hal_display_set_rotation` 转过之后，玻璃还是那块玻璃：触摸芯片报的仍然是
+             * 出厂方向的坐标，而界面想要的是「按在了哪个像素上」。所以这里做一次**反向**旋转，
+             * 角度和显示那边相同 —— 画面顺时针转 90°，手指坐标就要逆时针转 90° 才能对得上。
+             *
+             * 转完再钳位：钳位放在前面的话，转之前的越界值会被夹到边上，转之后就成了另一个角。 */
+            const int32_t last = BOARD_DISPLAY_WIDTH - 1;
+            const int32_t rx = x;
+            const int32_t ry = y;
+            switch (hal_display_get_rotation() & 3) {
+            case 1:
+                x = ry;
+                y = last - rx;
+                break;
+            case 2:
+                x = last - rx;
+                y = last - ry;
+                break;
+            case 3:
+                x = last - ry;
+                y = rx;
+                break;
+            default:
+                break;
+            }
+
             s_last_touch_us = esp_timer_get_time();
 
             // Clamp coordinates to panel resolution

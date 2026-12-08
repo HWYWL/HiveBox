@@ -40,6 +40,13 @@ esp_err_t board_hal_init(void)
         ESP_LOGW(TAG, "hal_rtc_init warning: %s", esp_err_to_name(ret));
     }
 
+    // 1.6. The IMU (QMI8658) on the same I2C bus: configured once, read by whoever needs a
+    // direction. Not fatal when it is missing — a board without it still draws.
+    ret = hal_imu_init();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "hal_imu_init: %s", esp_err_to_name(ret));
+    }
+
     // 2. Initialize display (QSPI + DMA ping-pong buffers)
     ret = board_display_init();
     if (ret != ESP_OK) {
@@ -52,6 +59,10 @@ esp_err_t board_hal_init(void)
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "board_touch_init warning: %s", esp_err_to_name(ret));
     }
+
+    // 3.5. The button above has a direction to keep: the panel follows the box. Started after the
+    // touch controller because both halves move together — the image here, the coordinates there.
+    hal_imu_start_autorotate();
 
     // 4. Initialize physical button GPIOs
     ret = board_button_init();

@@ -36,9 +36,13 @@ use crate::shell::{DEFAULT_USER, KeyAction, TerminalModel};
 /// 23 是 telnet 的标准端口，客户端不用另外指定。
 pub const PORT: u16 = 23;
 
-/// 一条会话的线程栈。它只做字符串和几行 I/O，但 Rust 的格式化在上面还要占一层，
-/// 所以给得比「刚好够」宽一点 —— 这块板子的内部 RAM 只剩三十来 KB，一万字节是个折中。
-const SESSION_STACK: usize = 10 * 1024;
+/// 一条会话的线程栈。
+///
+/// 这个数字是量出来的，不是拍的：内部 RAM 只剩二十来 KB、**最大连续块 9.7 KB**，而 pthread
+/// 要的是一整块连续内存 —— 原来写 10 KB，`pthread_create` 直接报 “Failed to create task”，
+/// 客户端连上来什么也收不到。7 KB 塞得进那个块，而这个会话只做字符串、几次文件读，以及每行
+/// 一次的 `history_lines`。
+const SESSION_STACK: usize = 7 * 1024;
 
 const IAC: u8 = 255;
 const WILL: u8 = 251;
@@ -77,6 +81,9 @@ pub fn start(port: u16) -> std::io::Result<()> {
                     continue;
                 }
 
+                // 开不出线程的时候，连上来的人看到的是一根死线：所以先留一个句柄，用来道别。
+                let notice = stream.try_clone().ok();
+
                 let spawned = std::thread::Builder::new()
                     .name("telnet_session".into())
                     .stack_size(SESSION_STACK)
@@ -92,6 +99,14 @@ pub fn start(port: u16) -> std::io::Result<()> {
                 if let Err(error) = spawned {
                     BUSY.store(false, Ordering::SeqCst);
                     eprintln!("[telnet] 开会话线程失败: {error}");
+
+                    if let Some(mut notice) = notice {
+                        let _ = notice.write_all(
+                            "\r\n开不出会话线程了：板子的内存这会儿不够。等一会儿再连。\r\n"
+                                .as_bytes(),
+                        );
+                        let _ = notice.shutdown(std::net::Shutdown::Both);
+                    }
                 }
             }
         })?;

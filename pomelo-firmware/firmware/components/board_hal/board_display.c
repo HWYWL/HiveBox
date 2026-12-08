@@ -45,6 +45,21 @@ static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static SemaphoreHandle_t s_trans_done_sem = NULL;
 
+/* 画面方向，只存一个数字：真正干活的地方在 `hal_display_draw_bitmap` —— 转像素，不转面板。
+ *
+ * 这条路是撞出来的：这颗 CO5300 在 QSPI 下对 MADCTL（0x36）的**后续**改写完全没有反应。
+ * 初始化序列里写的 0xA0 是有效的（画面本来就是对的），但之后再写 0x00 / 0x60 / 0xC0，无论是
+ * 直接敲寄存器还是走 `esp_lcd_panel_mirror` / `esp_lcd_panel_swap_xy`，屏幕都一动不动 ——
+ * 侧着放拍照片验证过。所以面板这边保持不变，转在每一帧送过去的数据上。
+ *
+ * 代价是每次 flush 多一次重排（见 `fill_rotated_strip`）。它只处理**受损矩形**，不是整屏，
+ * 所以一秒几次的小面积刷新几乎看不出来；整屏重绘会慢一些，但整屏重绘本来就要四十多毫秒。
+ *
+ * 0..3 是顺时针转过的 90° 数。如果实测转向反了，把 `board_imu.c` 里那张档位表对调即可。 */
+static int s_rotation = 0;
+/// 刷屏的互斥量：按脏区刷新（渲染线程）和换方向那一刻的整屏重画（IMU 任务）会撞车。
+static SemaphoreHandle_t s_flush_lock = NULL;
+
 #if defined(CONFIG_BOARD_LCD_TE_GPIO) && (CONFIG_BOARD_LCD_TE_GPIO >= 0)
 #define BSP_LCD_TE CONFIG_BOARD_LCD_TE_GPIO
 #define BSP_LCD_TE_ENABLED 1
@@ -462,6 +477,11 @@ esp_err_t board_display_init(void)
         return ret;
     }
 
+    s_flush_lock = xSemaphoreCreateMutex();
+    if (s_flush_lock == NULL) {
+        ESP_LOGW(TAG, "刷屏互斥量创建失败：换方向时的整屏重画会和正常刷新撞车");
+    }
+
     esp_lcd_panel_reset(s_panel_handle);
     esp_lcd_panel_init(s_panel_handle);
     // Keep display blanked/off until first valid frame is written to prevent power-on green flash
@@ -556,6 +576,48 @@ esp_err_t board_display_init(void)
 #define BOARD_DISPLAY_PROFILE 0
 #endif
 
+/* 把一块像素按 `rot` 重排进 DMA 块。
+ *
+ * `out` 要装的是**目标**矩形 (dx1..dx2, dy1..dy2) 的内容，所以每个目标点反过来查它在源里的
+ * 位置：转 90° 时源那边是一串跨行的读，这是转置固有的代价。写始终是顺序的 —— `out` 在内部
+ * RAM 里，面板拿到的东西必须已经是一个规规矩矩的矩形。 */
+static void fill_rotated_strip(uint16_t *out, int32_t dx1, int32_t dx2, int32_t dy1, int32_t dy2,
+                               const uint16_t *pixels, int32_t stride, int rot)
+{
+    const int32_t strip_w = dx2 - dx1;
+
+    for (int32_t r = 0; dy1 + r < dy2; ++r) {
+        uint16_t *line = out + (size_t)r * (size_t)strip_w;
+        const int32_t dy = dy1 + r;
+
+        for (int32_t c = 0; c < strip_w; ++c) {
+            const int32_t dx = dx1 + c;
+
+            int32_t sx;
+            int32_t sy;
+
+            switch (rot) {
+            case 1:
+                sx = dy;
+                sy = BOARD_DISPLAY_HEIGHT - 1 - dx;
+                break;
+            case 2:
+                sx = BOARD_DISPLAY_WIDTH - 1 - dx;
+                sy = BOARD_DISPLAY_HEIGHT - 1 - dy;
+                break;
+            default:
+                sx = BOARD_DISPLAY_WIDTH - 1 - dy;
+                sy = dx;
+                break;
+            }
+
+            const uint16_t value = pixels[(size_t)sy * (size_t)stride + (size_t)sx];
+            // CO5300 要的是大端，和 `copy_row_rgb565_be` 做的是同一件事。
+            line[c] = (uint16_t)((value >> 8) | (value << 8));
+        }
+    }
+}
+
 void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels,
                               int32_t stride)
 {
@@ -577,8 +639,56 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
     if (x2 > BOARD_DISPLAY_WIDTH) x2 = BOARD_DISPLAY_WIDTH;
     if (y2 > BOARD_DISPLAY_HEIGHT) y2 = BOARD_DISPLAY_HEIGHT;
 
-    const int32_t width = x2 - x1;
-    const int32_t height = y2 - y1;
+    if (x2 - x1 <= 0 || y2 - y1 <= 0) {
+        return;
+    }
+
+    /* 画面转过之后，这一块要去面板上的哪个位置。
+     *
+     * 转在**像素**上，不转面板：实测这颗 CO5300 在 QSPI 下对 MADCTL（0x36）的后续改写没有任何
+     * 反应 —— 初始化时写 0xA0 有效，之后再写就石沉大海，屏幕纹丝不动。所以这里把数据重排一遍，
+     * 再把目标矩形交给面板：目标空间就是面板空间，`s_rotation` 是画面顺时针转过的 90° 数。
+     *
+     * 矩形跟着转，宽高跟着换 —— 面板是正方形的，所以转完还在 480×480 里，不会越界。 */
+    const int rot = s_rotation & 3;
+
+    int32_t dx1 = x1;
+    int32_t dy1 = y1;
+    int32_t dx2 = x2;
+    int32_t dy2 = y2;
+
+    if (rot == 1) {
+        // 顺时针 90°：(x, y) -> (H-1-y, x)
+        dx1 = BOARD_DISPLAY_HEIGHT - y2;
+        dx2 = BOARD_DISPLAY_HEIGHT - y1;
+        dy1 = x1;
+        dy2 = x2;
+    } else if (rot == 2) {
+        // 180°：(x, y) -> (W-1-x, H-1-y)
+        dx1 = BOARD_DISPLAY_WIDTH - x2;
+        dx2 = BOARD_DISPLAY_WIDTH - x1;
+        dy1 = BOARD_DISPLAY_HEIGHT - y2;
+        dy2 = BOARD_DISPLAY_HEIGHT - y1;
+    } else if (rot == 3) {
+        // 逆时针 90°：(x, y) -> (y, W-1-x)
+        dx1 = y1;
+        dx2 = y2;
+        dy1 = BOARD_DISPLAY_WIDTH - x2;
+        dy2 = BOARD_DISPLAY_WIDTH - x1;
+    }
+
+    if (rot != 0) {
+        // 2 像素对齐这条约束是对**面板**说的，所以要在目标矩形上再做一次。
+        dx1 = (dx1 >> 1) << 1;
+        dy1 = (dy1 >> 1) << 1;
+        dx2 = ((dx2 + 1) >> 1) << 1;
+        dy2 = ((dy2 + 1) >> 1) << 1;
+        if (dx2 > BOARD_DISPLAY_WIDTH) dx2 = BOARD_DISPLAY_WIDTH;
+        if (dy2 > BOARD_DISPLAY_HEIGHT) dy2 = BOARD_DISPLAY_HEIGHT;
+    }
+
+    const int32_t width = dx2 - dx1;
+    const int32_t height = dy2 - dy1;
     if (width <= 0 || height <= 0) {
         return;
     }
@@ -595,6 +705,12 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
     int32_t strips = 0;
 #endif
 
+    /* 一次刷屏可能来自两条线程：渲染线程的按脏区刷新，和换方向那一刻的整屏重画。两块 DMA 缓冲
+     * 是共用的，交叉进来说不定就把半张图送出去了 —— 所以这一整段上锁。 */
+    if (s_flush_lock != NULL) {
+        xSemaphoreTake(s_flush_lock, portMAX_DELAY);
+    }
+
     // Only auto-synchronize if no frame pacing timestamp was recorded at all
     if (s_last_frame_start_us == 0) {
         hal_display_wait_vsync();
@@ -606,8 +722,8 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
     // Scan direction matching physical Gate driver scan: Right to Left (x2 -> x1).
     // Slicing vertically along X makes DMA progression parallel to the physical OLED scan,
     // breaking the 45-degree diagonal tearing plane into a parallel beam chasing model.
-    for (int32_t x = x2; x > x1; ) {
-        int32_t cur_x1 = (x - s_chunk_strip_width >= x1) ? (x - s_chunk_strip_width) : x1;
+    for (int32_t x = dx2; x > dx1; ) {
+        int32_t cur_x1 = (x - s_chunk_strip_width >= dx1) ? (x - s_chunk_strip_width) : dx1;
         int32_t cur_x2 = x;
         int32_t strip_w = cur_x2 - cur_x1;
 
@@ -615,10 +731,14 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
 #if BOARD_DISPLAY_PROFILE
         const int64_t probe_t0 = esp_timer_get_time();
 #endif
-        for (int32_t r = 0; r < height; ++r) {
-            const uint16_t *in = pixels + (size_t)(y1 + r) * (size_t)stride + (size_t)cur_x1;
-            uint16_t *out = s_dma_chunk[buf_idx] + (size_t)r * (size_t)strip_w;
-            copy_row_rgb565_be(in, out, strip_w);
+        if (rot == 0) {
+            for (int32_t r = 0; r < height; ++r) {
+                const uint16_t *in = pixels + (size_t)(y1 + r) * (size_t)stride + (size_t)cur_x1;
+                uint16_t *out = s_dma_chunk[buf_idx] + (size_t)r * (size_t)strip_w;
+                copy_row_rgb565_be(in, out, strip_w);
+            }
+        } else {
+            fill_rotated_strip(s_dma_chunk[buf_idx], cur_x1, cur_x2, dy1, dy2, pixels, stride, rot);
         }
 #if BOARD_DISPLAY_PROFILE
         swap_us += esp_timer_get_time() - probe_t0;
@@ -638,7 +758,7 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
         }
 
         // Send over QSPI via DMA
-        esp_lcd_panel_draw_bitmap(s_panel_handle, cur_x1, y1, cur_x2, y2, s_dma_chunk[buf_idx]);
+        esp_lcd_panel_draw_bitmap(s_panel_handle, cur_x1, dy1, cur_x2, dy2, s_dma_chunk[buf_idx]);
         dma_pending = true;
 
         buf_idx = 1 - buf_idx;
@@ -654,6 +774,10 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
 #if BOARD_DISPLAY_PROFILE
         dma_us += esp_timer_get_time() - probe_w0;
 #endif
+    }
+
+    if (s_flush_lock != NULL) {
+        xSemaphoreGive(s_flush_lock);
     }
 
 #if BOARD_DISPLAY_PROFILE
@@ -725,6 +849,42 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2, con
         s_boot_confirmed = true;
         board_hal_confirm_boot();
     }
+}
+
+esp_err_t hal_display_set_rotation(int quarter_turns)
+{
+    if (s_panel_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    quarter_turns &= 3;
+
+    if (quarter_turns == s_rotation) {
+        return ESP_OK;
+    }
+
+    s_rotation = quarter_turns;
+    ESP_LOGW(TAG, "画面方向: %d°", quarter_turns * 90);
+
+    /* 已经画好的那一屏不会自己变过来。
+     *
+     * 界面只在有东西变了的时候才重绘（`platform.rs` 里那个 `dirty` 判断），而「盒子倒了」不在
+     * 它关心的事情里 —— 等它自己发现，得等到下一个像素变化，而钟面只走到分钟。所以这里用上一帧
+     * 的缓冲当场重画一整屏：转的是像素，而那一帧本来就完整地留在 `s_last_pixels` 里。
+     *
+     * 代价是这一次重画四十来毫秒，换来的是「翻过来，画面立刻跟着翻」。 */
+    const uint16_t *pixels = (const uint16_t *)s_last_pixels;
+    const int32_t stride = s_last_stride;
+    if (pixels != NULL && stride > 0) {
+        hal_display_draw_bitmap(0, 0, BOARD_DISPLAY_WIDTH, BOARD_DISPLAY_HEIGHT, pixels, stride);
+    }
+
+    return ESP_OK;
+}
+
+int hal_display_get_rotation(void)
+{
+    return s_rotation;
 }
 
 void hal_display_set_power(bool on)

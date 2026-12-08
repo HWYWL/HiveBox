@@ -61,6 +61,19 @@ void hal_display_draw_bitmap(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
 void hal_display_wait_vsync(void);
 
 /**
+ * @brief 把整块画面转 90° 的整数倍：0 = 出厂方向，1 = 顺时针 90°，2 = 倒过来，3 = 逆时针 90°。
+ *
+ * 转的是面板自己的扫描方向（CO5300 的 MADCTL，一次寄存器写入），不是像素：图像在玻璃上转，
+ * 帧缓冲一动不动，所以这一步不花时间，也不影响已经画好的内容。触摸坐标的换算在
+ * `board_touch.c` 里按同一个值做反变换 —— 两处必须同时改，只改一处的结果是「画面转了、
+ * 手指还在按老位置」。
+ */
+esp_err_t hal_display_set_rotation(int quarter_turns);
+
+/** @brief 当前的旋转档位（0..3），触摸那边用它做反变换。 */
+int hal_display_get_rotation(void);
+
+/**
  * @brief Turn display panel power on or off (e.g. sleep/wake).
  */
 void hal_display_set_power(bool on);
@@ -209,6 +222,54 @@ esp_err_t hal_event_init(void);
 bool hal_event_send(const hal_event_t *ev);
 bool hal_event_send_from_isr(const hal_event_t *ev);
 bool hal_event_wait(hal_event_t *out_event, uint32_t timeout_ms);
+
+/* ---------------------------------------------------------------------------
+ * QMI8658 六轴 IMU（加速度 + 陀螺仪），挂在共享 I2C 总线 0x6B。
+ *
+ * 只报原始的三个轴，不解释「谁是上」：芯片焊在板子上朝哪个方向，和屏幕朝哪个方向之间
+ * 没有必然关系，那是上层（自动旋转）该决定的事。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * @brief 上电配置 QMI8658（±4 g / ±512 dps @ 128 Hz）。读不到就返回错误，不致命。
+ */
+esp_err_t hal_imu_init(void);
+
+/**
+ * @brief 读三个轴的加速度，单位 g（静止时模长约等于 1）。
+ */
+esp_err_t hal_imu_read_accel(float *x_g, float *y_g, float *z_g);
+
+/**
+ * @brief 读三个轴的角速度，单位度/秒。
+ */
+esp_err_t hal_imu_read_gyro(float *x_dps, float *y_dps, float *z_dps);
+
+/**
+ * @brief 芯片是否在线（`hal_imu_init` 成功过）。
+ */
+bool hal_imu_present(void);
+
+/**
+ * @brief 起一条任务：每 200 ms 读一次重力方向，稳定 600 ms 后把画面转到那一档。
+ *
+ * 它做的是「谁朝上」，不是「谁在动」—— 平放时不动，侧放时保持，翻过来 180° 才跟着翻。
+ * 画面转的是面板扫描方向（MADCTL），触摸坐标在 board_touch.c 里反向换算。
+ */
+void hal_imu_start_autorotate(void);
+
+/**
+ * @brief 开关自动转向。手动指定过方向之后应当关掉，否则传感器下一秒就把人的选择覆盖了。
+ */
+void hal_imu_set_autorotate(bool enabled);
+
+/**
+ * @brief 把**当前这个姿势**当作正立，并把它存下来（NVS）。
+ *
+ * 装配决定了「重力压在哪个轴上算正立」，这件事没法从代码里推，只能摆一次告诉它。标定之后
+ * 四档整体平移，自动转向接着开。平放时无法标定（重力压在屏幕法线上），返回错误。
+ */
+esp_err_t hal_imu_orient_up(void);
 
 /* ---------------------------------------------------------------------------
  * AXP2101 PMIC power management.

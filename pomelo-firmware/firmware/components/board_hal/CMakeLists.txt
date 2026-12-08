@@ -25,6 +25,7 @@ idf_component_register(
         "board_audio.c"
         "board_wifi.c"
         "board_rtc.c"
+        "board_imu.c"
         "board_time.c"
         "board_storage.c"
         "board_system.c"

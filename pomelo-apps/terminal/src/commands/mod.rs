@@ -4,9 +4,11 @@ pub mod clear;
 pub mod echo;
 pub mod free;
 pub mod help;
+pub mod imu;
 pub mod ls;
 pub mod pwd;
 pub mod rm;
+pub mod rotate;
 pub mod wifi;
 
 use crate::shell::TerminalModel;
@@ -33,11 +35,13 @@ impl CommandRegistry {
             commands: Vec::new(),
         };
         reg.register(help::HelpCommand);
+        reg.register(imu::ImuCommand);
         reg.register(ls::LsCommand);
         reg.register(cd::CdCommand);
         reg.register(pwd::PwdCommand);
         reg.register(cat::CatCommand);
         reg.register(rm::RmCommand);
+        reg.register(rotate::RotateCommand);
         reg.register(free::FreeCommand);
         reg.register(echo::EchoCommand);
         reg.register(clear::ClearCommand);
